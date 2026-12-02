@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Filter a catalogue CSV and optionally calculate angular correlations.
+
+Example:
+  python3 script/point-corr --input data/radio-cat.csv \
+    --output-dir data \
+    --columns redshift Total_flux --thr_type higher lower --val 0.5 0.01 \
+    --class SFG
+
+Thresholds are strict: lower means <, higher means >. All conditions are ANDed.
+Multiple classes are ORed. Blank, nonnumeric, and nonfinite threshold values
+are excluded. Numeric sentinel values such as -99 remain numeric; exclude
+them explicitly with thresholds where appropriate. CSV text is preserved.
+With --correlation, output CSV contains angular correlation bins instead of
+selected rows. Requires numpy and scipy. Use script/plot-corr to plot CSV outputs.
+Positional errors are independent Gaussian coordinate errors (RA, not RA*cos DEC).
+Random points are fixed across realizations to isolate positional uncertainty.
+Jackknife errors include finite-area sampling fluctuations and shot noise;
+they do not isolate cosmic variance or correct the integral constraint.
+"""
+
+import argparse
+import csv
+import math
+import re
+from pathlib import Path
+
+
+def number(value):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--input', '--input-csv', required=True, type=Path)
+    parser.add_argument('--output-dir', type=Path, default=Path('data'),
+                        help='Directory for automatically named CSV output (default: data)')
+    parser.add_argument('--columns', nargs='+', default=[], help='Numeric columns to filter')
+    parser.add_argument('--thr_type', '--thr-type', nargs='+', default=[],
+                        choices=['lower', 'higher'], help='One comparison per column')
+    parser.add_argument('--val', nargs='+', type=float, default=[],
+                        help='One threshold per column, in the same order')
+    parser.add_argument('--class', dest='classes', nargs='+',
+                        help='Classification labels to keep (case insensitive)')
+    parser.add_argument('--x', default='RA', help='RA coordinate column (default: RA)')
+    parser.add_argument('--y', default='DEC', help='DEC coordinate column (default: DEC)')
+    from point_corr_core import METHODS
+    parser.add_argument('--correlation', choices=METHODS + ['all'],
+                        help='Angular estimator: natural, davis-peebles, hewett, hamilton, landy-szalay, or all')
+    parser.add_argument('--nreal', type=int, default=1,
+                        help='Gaussian positional realizations (default: 1; even one is perturbed)')
+    parser.add_argument('--parallel', type=int,
+                        help='Workers; default 1 for nreal=1, otherwise min(nreal, max(1, ncpu-2))')
+    parser.add_argument('--estimate', action='store_true',
+                        help='Only estimate correlation time, peak RAM and total/peak disk with a bounded pilot')
+    parser.add_argument('--random', type=Path, help='Random catalogue CSV matching survey selection')
+    parser.add_argument('--random-factor', type=int, default=10,
+                        help='Generated random/data size ratio (default: 10)')
+    parser.add_argument('--ra-error', default='RA_err', help='RA coordinate uncertainty column')
+    parser.add_argument('--dec-error', default='DEC_err', help='DEC uncertainty column')
+    parser.add_argument('--error-unit', choices=['deg', 'arcsec'], default='deg')
+    parser.add_argument('--bintype', choices=['log', 'linear', 'exp', 'equal-count'], default='log',
+                        help='log (default), linear, exp, or equal-count (approximately equal DD pairs per bin)')
+    parser.add_argument('--nbin', '--bins', dest='bins', type=int, default=16,
+                        help='Number of angular bins (default: 16)')
+    parser.add_argument('--th_min', '--theta-min', dest='theta_min', type=float,
+                        help='Minimum separation in degrees (default: smallest positive data-pair separation)')
+    parser.add_argument('--th_max', '--theta-max', dest='theta_max', type=float,
+                        help='Maximum separation in degrees (default: largest data-pair separation)')
+    parser.add_argument('--jackknife-side', type=int, default=3,
+                        help='Equal-area RA/sin(DEC) grid side; default 3 gives 9 jackknife regions')
+    parser.add_argument('--seed', type=int, default=42, help='Reproducible random seed')
+    parser.add_argument('--correct-finite', action='store_true',
+                        help='Apply leading-order angular integral-constraint correction; assumes a power law')
+    parser.add_argument('--ic-slope', type=float, default=0.8,
+                        help='Fixed delta in w=A*(theta/1deg)^(-delta) (default: 0.8)')
+    args = parser.parse_args()
+    def slug(value):
+        return re.sub(r'[^A-Za-z0-9_.-]+', '-', value).strip('-') or 'unknown'
+    classification = '-'.join(slug(c) for c in sorted(set(args.classes or []))) or 'all-classes'
+    if args.correlation:
+        filename = f'correlation-{args.correlation}-{classification}-{args.bintype}-nreal{args.nreal}.csv'
+    else:
+        filename = f'selected-{classification}.csv'
+    args.output = args.output_dir / filename
+    if args.correct_finite:
+        if not args.correlation:
+            parser.error('--correct-finite requires --correlation')
+        args.output = args.output.with_stem(args.output.stem + '_fincorr')
+    if not math.isfinite(args.ic_slope) or not 0 < args.ic_slope < 2:
+        parser.error('--ic-slope must be finite and between 0 and 2')
+    if args.nreal < 1 or (args.parallel is not None and args.parallel < 1):
+        parser.error('--nreal and --parallel must be positive')
+    if args.random_factor < 1 or args.bins < 1 or args.jackknife_side < 2:
+        parser.error('--random-factor and --nbin must be positive; --jackknife-side must be >= 2')
+    for value in [args.theta_min, args.theta_max]:
+        if value is not None and (not math.isfinite(value) or not 0 <= value <= 180):
+            parser.error('Angular limits must be finite and between 0 and 180 degrees')
+    if args.seed < 0:
+        parser.error('--seed must be nonnegative')
+    if args.estimate and not args.correlation:
+        parser.error('--estimate requires --correlation')
+    if len({len(args.columns), len(args.thr_type), len(args.val)}) != 1:
+        parser.error('--columns, --thr_type and --val must have equal numbers of entries')
+    if any(not math.isfinite(v) for v in args.val):
+        parser.error('Thresholds must be finite numbers')
+    paths = [p.resolve() for p in (args.input, args.output)]
+    if len(set(paths)) != 2:
+        parser.error('Input and output CSV must be different files')
+    if args.random and args.random.resolve() in paths[1:]:
+        parser.error('Outputs must not overwrite the random catalogue')
+    try:
+        with args.input.open(newline='', encoding='utf-8-sig') as stream:
+            reader = csv.DictReader(stream)
+            fields = reader.fieldnames
+            if not fields or len(set(fields)) != len(fields):
+                parser.error('Input must have a nonempty header with unique column names')
+            required = set(args.columns + [args.x, args.y])
+            if args.classes:
+                required.add('classification')
+            missing = required - set(fields)
+            if missing:
+                parser.error('Unknown columns: ' + ', '.join(sorted(missing)))
+            rows = list(reader)
+        if any(None in row or any(v is None for v in row.values()) for row in rows):
+            parser.error('Input contains rows whose field count does not match the header')
+        classes = {c.strip().casefold() for c in args.classes or []}
+        selected = []
+        for row in rows:
+            if classes and row['classification'].strip().casefold() not in classes:
+                continue
+            keep = True
+            for column, comparison, threshold in zip(args.columns, args.thr_type, args.val):
+                value = number(row[column])
+                if value is None or not (value < threshold if comparison == 'lower'
+                                         else value > threshold):
+                    keep = False
+                    break
+            if keep:
+                selected.append(row)
+
+        if args.correlation:
+            from point_corr_core import run
+            run(args, selected, parser)
+            return
+
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with args.output.open('w', newline='', encoding='utf-8') as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(selected)
+    except (OSError, ValueError, csv.Error, ImportError) as exc:
+        parser.error(str(exc))
+    print(f'Selected {len(selected):,} of {len(rows):,} rows -> {args.output}')
+
+
+if __name__ == '__main__':
+    main()
